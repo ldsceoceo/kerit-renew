@@ -91,6 +91,11 @@ REQUESTS_PROXIES = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY els
 
 HCAPTCHA_IFRAME_SELECTOR = 'iframe[src*="hcaptcha.com"]'
 
+# 盲点校准（录制铁证 + 截图互证）：checkbox 在 iframe 框内左上，
+# frame-relative 约 (29, 39)。中英文 widget 行高差几个像素，漂了调这两个数。
+HC_BLIND_DX = 29
+HC_BLIND_DY = 39
+
 if sys.platform == "win32":
     DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -400,8 +405,11 @@ def open_browser(p, state=None):
         except Exception:
             pass
     if USING_PATCHRIGHT:
+        # --window-size 钉死窗口（xvfb 屏幕虽是 1920x1080，窗口默认只有 ~1280 宽；
+        # 钉死后每次视口一致，截图坐标可移植复盘）。viewport=None 跟随窗口。
         browser = p.chromium.launch(channel="chrome", headless=False,
-                                    args=["--disable-infobars"], proxy=proxy_arg)
+                                    args=["--disable-infobars",
+                                          "--window-size=1920,1080"], proxy=proxy_arg)
         ctx = browser.new_context(viewport=None, **ctx_kwargs)
         page = ctx.new_page()
         return browser, page, state_applied
@@ -549,14 +557,25 @@ def _human_click(page, x, y):
         return False
 
 
-def hcaptcha_blind_pass(page, timeout=60, max_rounds=2):
-    """hCaptcha checkbox：等渲染 → 点框内 #checkbox 元素 → 轮询验收。
+def _poll_captcha_result(page, base_h, timeout):
+    """轮询验收：True（通过）/ 'DRAG'（挑战弹起）/ False（超时）。只读，不再点。"""
+    start = time.time()
+    while time.time() - start < timeout:
+        if _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page):
+            return True
+        if _is_drag_challenge_open(page, base_h):
+            return "DRAG"
+        time.sleep(2)
+    return False
 
-    widget 脚本在代理+CI 下加载慢（iframe 占位先出、checkbox 后渲染），
-    必须等 #checkbox 真出来再点；超时后若框刚渲染出来则补打一次（限 max_rounds 轮）。
-    返回 True（验证通过）/ 'DRAG'（挑战弹起，转人工）/ False（超时）。
 
-    毒化铁律：每轮只打一次；轮询只读 token / aria-checked / 框体高度。"""
+def hcaptcha_blind_pass(page, wait_first=60, wait_retry=30, max_rounds=2):
+    """hCaptcha 盲点为主：等渲染 → 盲点坐标先打 → 元素盒坐标 → 元素直点收尾。
+
+    落点顺序（每轮内）：iframe 盒 + 校准偏移 (HC_BLIND_DX, HC_BLIND_DY) →
+    #checkbox 元素盒中心 → #checkbox 元素直点。验收只读（token / aria-checked /
+    框体展开），限 max_rounds 轮。
+    返回 True（验证通过）/ 'DRAG'（挑战弹起，转人工）/ False（超时）。"""
     if _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page):
         log("✅ hCaptcha 已通过，无需点击")
         return True
@@ -564,55 +583,64 @@ def hcaptcha_blind_pass(page, timeout=60, max_rounds=2):
         log("ℹ️ 未检测到 hCaptcha 验证框，无需验证。")
         return True
     base_h = _hcaptcha_max_frame_h(page)
-    last_err = ""
     for rnd in range(1, max_rounds + 1):
-        # 等 checkbox 渲染（首轮 30s，补打轮 15s）
-        frame = _wait_checkbox_frame(page, timeout=30 if rnd == 1 else 15)
-        clicked = False
-        if frame is not None:
-            # 1) 框内元素直点（#checkbox 为稳定 div，走 CDP 可信事件）
-            try:
-                frame.locator("#checkbox").first.click(timeout=5000)
-                log(f"🖱️ 第 {rnd} 轮：已点击框内 #checkbox 元素")
-                clicked = True
-            except Exception as e:
-                last_err = str(e).split("\n")[0][:120]
-                # 2) 退化：#checkbox 元素盒中心坐标，人形时序（比 iframe 猜坐标准）
-                try:
-                    box = frame.locator("#checkbox").first.bounding_box(timeout=5000)
-                except Exception:
-                    box = None
-                if box:
-                    log(f"🖱️ 第 {rnd} 轮：坐标点元素盒中心 "
-                        f"({int(box['width'])}x{int(box['height'])})...")
-                    clicked = _human_click(page, box["x"] + box["width"] / 2,
-                                           box["y"] + box["height"] / 2)
-        else:
-            log(f"⚠️ 第 {rnd} 轮：checkbox 迟迟未渲染" + (f"（{last_err}）" if last_err else ""))
-            # 3) 终极兜底：iframe 盒猜坐标打一次（框内左侧，垂直居中）
-            try:
-                handles = _find_visible_hcaptcha_frames(page)
-                box = handles[-1].bounding_box() if handles else None
-            except Exception:
-                box = None
-            if box:
-                log("🖱️ iframe 盒猜坐标兜底...")
-                clicked = _human_click(page, box["x"] + random.uniform(18, 34),
-                                       box["y"] + box["height"] / 2 + random.uniform(-4, 4))
-        if not clicked:
-            log(f"⚠️ 第 {rnd} 轮未能落点" + (f"：{last_err}" if last_err else ""))
+        # 等 checkbox 渲染（widget 脚本慢；poll 到即走，不等满）
+        frame = _wait_checkbox_frame(page, timeout=wait_first if rnd == 1 else wait_retry)
+        if frame is None:
+            log(f"⚠️ 第 {rnd} 轮：checkbox 迟迟未渲染，跳过本轮")
             continue
-        start = time.time()
-        while time.time() - start < timeout:
-            if _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page):
-                log("✅ hCaptcha 验证通过！")
+        # 1) 盲点坐标先打（校准偏移 + 少量抖动，保持人形）
+        try:
+            handles = _find_visible_hcaptcha_frames(page)
+            box = handles[-1].bounding_box() if handles else None
+        except Exception:
+            box = None
+        if box:
+            x = box["x"] + HC_BLIND_DX + random.uniform(-3, 3)
+            y = box["y"] + HC_BLIND_DY + random.uniform(-3, 3)
+            log(f"🖱️ 第 {rnd} 轮盲点 ({int(x)},{int(y)}) [偏移+{HC_BLIND_DX}+{HC_BLIND_DY}]...")
+            _human_click(page, x, y)
+            r = _poll_captcha_result(page, base_h, 20)
+            if r is True:
+                log("✅ hCaptcha 验证通过！（盲点命中）")
                 return True
-            if _is_drag_challenge_open(page, base_h):
+            if r == "DRAG":
                 log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
                 safe_shot(page, "kerit-drag.png")
                 return "DRAG"
-            time.sleep(2)
-        log(f"⏳ 第 {rnd} 轮 poll 超时，复查框体状态…")
+        # 2) 元素盒中心坐标（#checkbox 28x28 稳定 div）
+        try:
+            ebox = frame.locator("#checkbox").first.bounding_box(timeout=5000)
+        except Exception:
+            ebox = None
+        if ebox:
+            ex, ey = ebox["x"] + ebox["width"] / 2, ebox["y"] + ebox["height"] / 2
+            log(f"🖱️ 第 {rnd} 轮元素盒坐标 ({int(ex)},{int(ey)})...")
+            _human_click(page, ex, ey)
+            r = _poll_captcha_result(page, base_h, 15)
+            if r is True:
+                log("✅ hCaptcha 验证通过！（元素盒命中）")
+                return True
+            if r == "DRAG":
+                log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
+                safe_shot(page, "kerit-drag.png")
+                return "DRAG"
+        # 3) 元素直点收尾（走 CDP 可信事件）
+        try:
+            frame.locator("#checkbox").first.click(timeout=5000)
+            log(f"🖱️ 第 {rnd} 轮元素直点收尾")
+        except Exception as e:
+            log(f"⚠️ 第 {rnd} 轮元素直点失败：{str(e).split(chr(10))[0][:100]}")
+            continue
+        r = _poll_captcha_result(page, base_h, 45)
+        if r is True:
+            log("✅ hCaptcha 验证通过！（元素直点命中）")
+            return True
+        if r == "DRAG":
+            log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
+            safe_shot(page, "kerit-drag.png")
+            return "DRAG"
+        log(f"⏳ 第 {rnd} 轮未过，复查框体状态…")
     log("❌ hCaptcha 验证超时。")
     safe_shot(page, "kerit-captcha-timeout.png")
     return False
@@ -729,9 +757,11 @@ def page_free_status(page):
 
 
 def renew_heartbeat(page, require_captcha=False):
-    """单次 heartbeat：等按钮→读hint→等使能→hCaptcha→真鼠标点击→toast+seconds_left复核。
+    """heartbeat 续满循环：等按钮→读hint→等使能→hCaptcha→真鼠标点击→复核，GO 则下一轮。
 
-    返回 (result, before, after, note)，result ∈ SUCCESS / PENDING / NO_BUTTON / FAIL / DRAG。"""
+    单次 +1 天，上限本周 cap（默认 7），8 次封顶；额度用完/顶满即停。
+    返回 (result, before, after, note)，result ∈ SUCCESS / PENDING / NO_BUTTON / FAIL / DRAG。
+    SUCCESS 的 note 含连续次数（如已续多次）。"""
     log("➡ 进入 heartbeat 续期流程...")
     st0 = page_free_status(page)
     g0 = decide_gate(st0["data"]) if st0.get("ok") else {"decision": "FALLBACK", "note": "页内状态读取失败"}
@@ -800,92 +830,130 @@ def renew_heartbeat(page, require_captcha=False):
         return ("PENDING", before, before,
                 f"按钮持续 disabled: {hint[:100]}" if hint else "按钮持续 disabled（周次数用完或已顶满）")
 
-    # hCaptcha：页面为准（API 的 require_captcha 常为 false，但框子实际在）。
-    # 只要验证框可见且未通过，就先过盾再点按钮，否则页内直接 toast 劝退。
-    api_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
-    widget_visible = len(_find_visible_hcaptcha_frames(page)) > 0
-    already_passed = _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page)
-    if (api_captcha or widget_visible) and not already_passed:
-        log("🛡️ 处理 hCaptcha checkbox（API 标记:"
-            f"{api_captcha}，框体可见:{widget_visible}）…")
-        safe_shot(page, "kerit-captcha.png")
-        cap = hcaptcha_blind_pass(page, timeout=60)
-        if cap == "DRAG":
-            return ("DRAG", before, before, "拖拽/拼图题弹起，需人工或刷新无障碍 cookie")
-        if cap is not True:
-            log("⚠️ 未确认验证通过，仍将尝试点击，由页内逻辑判定...")
-    elif already_passed:
-        log("✅ hCaptcha 已通过（token/对钩就绪），直接点续期")
+    # 连续续满：单次 +1 天，循环直到顶满/额度用完。
+    # 上限取本周 cap（默认 7），8 次封顶防死循环；每轮复查门控，GO 才继续。
+    import math
     try:
-        safe_shot(page, "kerit-before-click.png")
-    except Exception:
-        pass
+        cap_n = int((st0.get("data") or {}).get("renews_per_week") or 7)
+    except (TypeError, ValueError):
+        cap_n = 7
+    max_rounds = min(max(cap_n, 1), 8)
+    try:
+        last_left = float((st0.get("data", {}).get("server") or {}).get("seconds_left") or 0)
+    except (TypeError, ValueError):
+        last_left = 0
+    successes = 0
+    after = before
 
-    # 真鼠标点击按钮中心（trusted 事件）；被遮挡时回退 JS 直触
-    try:
-        btn.scroll_into_view_if_needed(timeout=5000)
-    except Exception:
-        pass
-    try:
-        box = btn.bounding_box(timeout=5000)
-    except Exception:
-        box = None
-    clicked = False
-    if box:
-        clicked = _human_click(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
-    if not clicked:
-        log("⚠️ 真鼠标点击失败，改用 JS 直触...")
+    def _partial(fb_result, fb_note):
+        if successes:
+            return ("SUCCESS", before, after, f"连续续期 {successes} 次；后续：{fb_note}")
+        return (fb_result, before, after, fb_note)
+
+    for rnd in range(1, max_rounds + 1):
+        if successes:
+            log(f"── 第 {rnd} 次 heartbeat（已续 {successes} 次）──")
+            try:
+                page.wait_for_function(
+                    "() => { const b = document.getElementById('free-renew-btn'); return b && !b.disabled; }",
+                    timeout=30000)
+            except Exception:
+                return _partial("PENDING", "按钮未恢复使能（疑似已顶满/次数用完）")
+
+        # hCaptcha：页面为准（token 单次有效，每轮复查）。
+        # 只要验证框可见且未通过，就先过盾再点按钮，否则页内直接 toast 劝退。
+        api_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
+        widget_visible = len(_find_visible_hcaptcha_frames(page)) > 0
+        already_passed = _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page)
+        if (api_captcha or widget_visible) and not already_passed:
+            log("🛡️ 处理 hCaptcha checkbox（API 标记:"
+                f"{api_captcha}，框体可见:{widget_visible}）…")
+            safe_shot(page, "kerit-captcha.png")
+            cap = hcaptcha_blind_pass(page)
+            if cap == "DRAG":
+                return _partial("DRAG", "拖拽/拼图题弹起，需人工或刷新无障碍 cookie")
+            if cap is not True:
+                log("⚠️ 未确认验证通过，仍将尝试点击，由页内逻辑判定...")
+        elif already_passed:
+            log("✅ hCaptcha 已通过（token/对钩就绪），直接点续期")
         try:
-            clicked = page.evaluate(
-                "() => { const b = document.getElementById('free-renew-btn');"
-                " if (!b) return false; b.click(); return true; }")
-        except Exception:
-            clicked = False
-    if not clicked:
-        try:
-            safe_shot(page, "kerit-error.png")
+            safe_shot(page, "kerit-before-click.png")
         except Exception:
             pass
-        return ("NO_BUTTON", before, before, "点击时按钮已消失")
-    log("👆 已点击 Send a heartbeat")
-    time.sleep(4)
-    try:
-        safe_shot(page, "kerit-after-click.png")
-    except Exception:
-        pass
 
-    try:
-        body = (page.evaluate("() => (document.body.innerText || '').slice(0, 4000)") or "")
-    except Exception:
-        body = ""
-    low = body.lower()
-    if re.search(r"please complete the human check", body, re.I):
-        return ("FAIL", before, before, "需要人工验证，本次无法自动续期")
-    if re.search(r"please wait a moment|too many|rate limit", low):
-        return ("PENDING", before, before, "触发限流/冷却，下次再试")
+        # 真鼠标点击按钮中心（trusted 事件）；被遮挡时回退 JS 直触
+        try:
+            btn.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        try:
+            box = btn.bounding_box(timeout=5000)
+        except Exception:
+            box = None
+        clicked = False
+        if box:
+            clicked = _human_click(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        if not clicked:
+            log("⚠️ 真鼠标点击失败，改用 JS 直触...")
+            try:
+                clicked = page.evaluate(
+                    "() => { const b = document.getElementById('free-renew-btn');"
+                    " if (!b) return false; b.click(); return true; }")
+            except Exception:
+                clicked = False
+        if not clicked:
+            try:
+                safe_shot(page, "kerit-error.png")
+            except Exception:
+                pass
+            return _partial("NO_BUTTON", "点击时按钮已消失")
+        log(f"👆 已点击 Send a heartbeat（第 {rnd} 次）")
+        time.sleep(4)
+        try:
+            safe_shot(page, "kerit-after-click.png")
+        except Exception:
+            pass
 
-    time.sleep(3)
-    st1 = page_free_status(page)
-    left0 = float((st0.get("data", {}).get("server") or {}).get("seconds_left") or float("nan")) if st0.get("ok") else float("nan")
-    left1 = float((st1.get("data", {}).get("server") or {}).get("seconds_left") or float("nan")) if st1.get("ok") else float("nan")
-    after = _fmt_left(left1) if st1.get("ok") else "未读取到"
-    log(f"🔍 复核: {before} ➔ {after}")
-    try:
-        safe_shot(page, "kerit-verify.png")
-    except Exception:
-        pass
-    import math
-    if (re.search(r"heartbeat sent|\+1 day", body, re.I)
-            or (math.isfinite(left0) and math.isfinite(left1) and left1 - left0 > 80000)):
-        log("🎉 续期成功")
-        return ("SUCCESS", before, after, "Heartbeat sent — +1 day")
-    if re.search(r"could not renew|not yet|all .* weekly heartbeats used|topped up", low):
-        return ("PENDING", before, after, "未到续期窗口/次数用完")
-    try:
-        safe_shot(page, "kerit-fail.png")
-    except Exception:
-        pass
-    return ("FAIL", before, after, "点击完成但未能确认入账")
+        try:
+            body = (page.evaluate("() => (document.body.innerText || '').slice(0, 4000)") or "")
+        except Exception:
+            body = ""
+        low = body.lower()
+        if re.search(r"please complete the human check", body, re.I):
+            return _partial("FAIL", "需要人工验证，本次无法自动续期")
+        if re.search(r"please wait a moment|too many|rate limit", low):
+            return _partial("PENDING", "触发限流/冷却")
+
+        time.sleep(3)
+        st1 = page_free_status(page)
+        left1 = float((st1.get("data", {}).get("server") or {}).get("seconds_left") or float("nan")) \
+            if st1.get("ok") else float("nan")
+        if (re.search(r"heartbeat sent|\+1 day", body, re.I)
+                or (math.isfinite(last_left) and math.isfinite(left1) and left1 - last_left > 80000)):
+            successes += 1
+            last_left = left1 if math.isfinite(left1) else last_left
+            after = _fmt_left(left1) if st1.get("ok") else after
+            log(f"🎉 第 {successes} 次续期成功（{before} ➔ {after}）")
+            try:
+                safe_shot(page, "kerit-verify.png")
+            except Exception:
+                pass
+            g = decide_gate(st1["data"]) if st1.get("ok") else {"decision": "FALLBACK", "note": "复核读数失败"}
+            if g["decision"] == "GO":
+                log(f"🔁 {g['note']}，继续下一次…")
+                human_delay(3.0, 5.0)
+                continue
+            return ("SUCCESS", before, after, f"连续续期 {successes} 次；{g['note']}")
+        if re.search(r"could not renew|not yet|all .* weekly heartbeats used|topped up", low):
+            return _partial("PENDING", "未到续期窗口/次数用完")
+        try:
+            safe_shot(page, "kerit-fail.png")
+        except Exception:
+            pass
+        return _partial("FAIL", "点击完成但未能确认入账")
+
+    return ("SUCCESS", before, after, f"连续续期 {successes} 次（达轮次上限）") \
+        if successes else ("FAIL", before, before, "轮次用完仍未入账")
 
 
 def dump_state_file(context, name="storage-state-final.json"):
