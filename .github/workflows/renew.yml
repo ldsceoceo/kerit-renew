@@ -8,28 +8,33 @@ on:
 
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 jobs:
   renew:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # weirdhost-renew2 基座：ubuntu-24.04 + xvfb 有头真 Chrome（patchright）。
+    # 若诊断出 SwiftShader 指纹导致验证框始终不渲染，再切 macos-latest。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
+        uses: actions/checkout@v6
         with:
-          node-version: '20'
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: true
 
-      - name: Install dependencies
+      - name: ⚙ 设置 Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: 🛠️ 安装系统依赖和python依赖
         run: |
-          npm install --legacy-peer-deps
-
-      - name: Install Playwright browsers
-        run: npx playwright install chromium --with-deps
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install patchright requests 'requests[socks]'
+          python -m patchright install --with-deps chrome
 
       - name: ⚙️ 部署 sing-box 代理
         # 注：if 里不能用 secrets 上下文；无 NODE_LINK 时脚本自行直连退出
@@ -51,18 +56,29 @@ jobs:
         env:
           KERIT_EMAIL: ${{ secrets.KERIT_EMAIL }}
           KERIT_PASSWORD: ${{ secrets.KERIT_PASSWORD }}
-          DASHBOARD_URL: ${{ vars.DASHBOARD_URL || 'https://billing.kerit.cloud/dashboard' }}
           AUTH_STATE: ${{ secrets.AUTH_STATE }}
-          AUTH_STATE_FILE: ''
+          HC_ACCESSIBILITY: ${{ secrets.HC_ACCESSIBILITY }}
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           AUTO_UPDATE_STATE: ${{ vars.AUTO_UPDATE_STATE || 'true' }}
           DRY_RUN: ${{ vars.DRY_RUN || 'false' }}
-          HEADLESS: true
-          TIMEZONE: ${{ vars.TIMEZONE || 'Asia/Shanghai' }}
-          LOCALE: en-US
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: npm start
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python -u app.py
+
+      # 更新时间到time.txt,避免6个月未更新导致工作流暂停（基座原样）
+      - name: 🕒 更新时间
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          echo "$(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')" > time.txt
+          git add time.txt
+          if git diff --cached --quiet; then
+            echo "No need to commit"
+          else
+            git commit -m "⏱️ Auto Update by Github Actions $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M:%S')"
+            git push origin main
+          fi
 
       - name: ☁️ 上传截图与日志
         if: always()

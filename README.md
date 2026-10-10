@@ -1,44 +1,24 @@
 # kerit-renew
 
 Kerit Cloud（https://billing.kerit.cloud）免费 Discord Bot 每日 heartbeat 自动续期。
-Node.js 18 + Playwright + GitHub Actions。底座复用 `aclclouds-renew`。
-
-## 续期规则（官方文档 + 前端逆向）
-
-- 每天-1天、每天可续1次、每周上限7次、归零自动停机；每用户仅1台免费机。
-- 门控与前端同构：`renewDisabled = capReached || atCeiling || abuse`。
-- 续期链：`POST /api/free/prepare` 取 `action_token` → 点 `#free-renew-btn` →
-  `POST /api/free/renew {captcha, action_token}` → toast `Heartbeat sent — +1 day`。
-
-## 目录
-
-- `renew.js` — 唯一脚本：API 预检 + 浏览器续期 + TG 报告（含 `--selftest` 门控单测）
-- `.github/workflows/renew.yml` — CI：每日巡检 `10 10 * * *`；无 npm cache（无 lockfile）
-- `package.json` / `README.md` / `.gitignore` / `AGENTS.md`
-- 本地仅有（绝不提交）：`.tmp/`（录制，含真实 cookie）、`screenshots/`
-
-## 常用命令
-
-```bash
-npm install
-node --check renew.js
-node renew.js --selftest
-# 演练（不点击）：DRY_RUN=true HEADLESS=false npm start
-```
 
 ## 环境变量
 
-`AUTH_STATE`（storageState 纯 JSON，可用 `.tmp/agentscribe-shield-auth-*.json` 转换）与
-`KERIT_EMAIL`+`KERIT_PASSWORD` 二选一；`GH_TOKEN`+`AUTO_UPDATE_STATE` 回写登录态；
-`TG_BOT_TOKEN`/`TG_CHAT_ID`；`NODE_LINK` 可选。
+在仓库 `Settings → Secrets and variables → Actions` 中添加以下 Secrets：
 
-## 待校准（需一次可续期录制确认，见 renew.js 内 [CALIBRATE] 标记）
+| Secret 名称 | 是否必填 | 说明 |
+|---|---|---|
+| `KERIT_EMAIL` | 二选一 | Kerit 账号邮箱（无 `AUTH_STATE` 时必填） |
+| `KERIT_PASSWORD` | 二选一 | Kerit 账号密码（无 `AUTH_STATE` 时必填） |
+| `AUTH_STATE` | 二选一 | 登录态 storageState 纯 JSON（推荐，免账密登录） |
+| `HC_ACCESSIBILITY` | ❌可选 | hCaptcha 无障碍 cookie（跳过视觉/拖拽题，定期刷新） |
+| `NODE_LINK` | ❌可选 | 代理节点地址，例如：vless:// vmess:// trojan:// hysteria2:// anytls://（不配置则直连） |
+| `TG_BOT_TOKEN` | ❌可选 | Telegram Bot Token |
+| `TG_CHAT_ID` | ❌可选 | Telegram Chat ID |
+| `GH_TOKEN` | ❌可选 | GitHub Personal Access Token，用于回写登录态 |
 
-1. toast 容器选择器（现按 body 全文匹配成功文案）
-2. 账密登录表单结构（best-effort，优先 AUTH_STATE）
-3. `require_captcha=true` 时 invisible 是否免人工
+`HC_ACCESSIBILITY` 的获取：访问 `https://dashboard.hcaptcha.com/welcome_accessibility`，点击"设置 Cookie"，从浏览器 Cookie 中复制 `hc_accessibility` 的值。
 
-## 二期（暂不做）
+## 免责声明
 
-- cron 自我调度（Kerit 每日一续，固定 cron 即可，调度收益小）
-- `ptlc_` 面板 key 巡检门控
+**⚠️ 免责声明**：本脚本仅供学习交流使用，使用者需遵守 [Kerit Cloud](https://billing.kerit.cloud) 的服务条款。因使用本脚本造成的任何问题，作者不承担任何责任。

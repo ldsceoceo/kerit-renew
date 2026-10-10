@@ -1,0 +1,884 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Kerit Cloud 每日 heartbeat 自动续期（weirdhost-renew2 基座移植版）.
+
+骨架照抄 weirdhost-renew2/app.py（eooce 系）：
+  open_browser（patchright 真 Chrome 有头 + xvfb）/ Cookie 优先→账密回退 /
+  API 预检门控 / eooce 风 TG / 三态 exit 码 / ubuntu+xvfb+sing-box workflow。
+
+本站差异（billing.kerit.cloud，见 renew.js 逆向结论，逻辑同构移植）：
+  1. 门控 decideGate 与前端 renderFree 同构：
+     renewDisabled = capReached || atCeiling || abuse，
+     数据源 GET /api/free/status（纯 cookie）。SKIP 免开浏览器，GO 走浏览器。
+  2. 验证是 hCaptcha（非 Turnstile）：checkbox 在 hcaptcha iframe 内，
+     token 字段 [name="h-captcha-response"]；拖拽题（将正确的形状放入空白格中）
+     不硬解，fail-fast + TG 告警转人工。
+  3. 无障碍 cookie hc_accessibility（域 .hcaptcha.com，secret HC_ACCESSIBILITY）：
+     种上后视觉/拖拽题直接跳过，只留 checkbox 或直接放行。本脚本最高优先级注入。
+  4. 续期按钮 #free-renew-btn（稳定 id，disabled 为初始态）：等出现→读 .fh-hint→
+     等使能（30s）→真鼠标点击→toast 'Heartbeat sent — +1 day' +
+     seconds_left +86400 复核。kguard 头由页内 fetch 自动带，脚本不仿造。
+  5. 旧 renew.js（Node + 原生 playwright headless）保留对照，不再维护。
+
+过盾点击法按 weirdhost-blind-click-case 移植，但针对 hCaptcha 调整：
+  hCaptcha iframe 位置稳定（右侧卡片），不做全屏视觉搜索，直接 iframe 盒坐标
+  单点（复选框约在框内左侧 x≈18~34，垂直居中），人形时序，与 Hiden-renew 实测一致。
+  毒化铁律同样有效：点击前禁重型 DOM 枚举，单点只打一次，token 轮询轻量。
+"""
+
+import os
+import re
+import sys
+import time
+import json
+import random
+import subprocess
+
+# 本地 win 控制台多为 GBK，直接 print emoji 会 UnicodeEncodeError；
+# CI 为 UTF-8。统一重配为 utf-8/replace：本地不崩，CI 无影响。
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+try:
+    from patchright.sync_api import sync_playwright
+    USING_PATCHRIGHT = True
+except ImportError:
+    try:
+        from playwright.sync_api import sync_playwright
+        USING_PATCHRIGHT = False
+    except ImportError:
+        sync_playwright = None
+        USING_PATCHRIGHT = False
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+
+# --- 环境变量（kerit 原名优先）---
+def _env(*names, default=""):
+    for n in names:
+        v = (os.environ.get(n) or "").strip()
+        if v:
+            return v
+    return default
+
+
+EMAIL = _env("KERIT_EMAIL", "EMAIL")
+PASSWORD = _env("KERIT_PASSWORD", "PASSWORD")
+AUTH_STATE_RAW = _env("AUTH_STATE", "AUTH_STATE_FILE")  # 内联 JSON 或文件路径都行，load 时分辨
+HC_ACCESSIBILITY = _env("HC_ACCESSIBILITY")  # hc_accessibility cookie 值（无障碍豁免）
+GH_TOKEN = _env("GH_TOKEN")
+AUTO_UPDATE_STATE = _env("AUTO_UPDATE_STATE", default="false").lower() in ("1", "true", "yes", "y", "on")
+TG_CHAT_ID = _env("TG_CHAT_ID")
+TG_BOT_TOKEN = _env("TG_BOT_TOKEN")
+DRY_RUN = _env("DRY_RUN", default="false").lower() in ("1", "true", "yes", "y", "on")
+
+BASE_URL = _env("DASHBOARD_URL", default="https://billing.kerit.cloud/dashboard").rstrip("/")
+API_BASE = _env("API_BASE", default="https://billing.kerit.cloud").rstrip("/")
+DOMAIN = "billing.kerit.cloud"
+
+# --- 代理配置（eooce 约定：只读 IS_PROXY / PROXY_SERVER，由 workflow 写入 GITHUB_ENV）---
+IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
+PROXY_SERVER = os.environ.get("PROXY_SERVER") or "http://127.0.0.1:1081"
+REQUESTS_PROXIES = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
+
+HCAPTCHA_IFRAME_SELECTOR = 'iframe[src*="hcaptcha.com"]'
+
+if sys.platform == "win32":
+    DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+else:
+    DEFAULT_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+
+
+def log(message):
+    print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}", flush=True)
+
+
+def human_delay(a=3.0, b=7.0):
+    time.sleep(random.uniform(a, b))
+
+
+STEALTH_JS = """
+try {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+} catch (e) {}
+"""
+
+
+# ============================================================
+# 基础：IP / TG（eooce 风，Kerit 版文案：前后剩余时间）
+# ============================================================
+
+def get_current_ip(proxy_server=None):
+    if not HAS_REQUESTS:
+        return "获取失败"
+    proxies = {"http": proxy_server, "https": proxy_server} if (proxy_server and IS_PROXY) else None
+    try:
+        resp = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=15)
+        if resp.status_code == 200:
+            return resp.text.strip()
+        return "获取失败"
+    except Exception as e:
+        log(f"❌ 获取出口IP失败: {e}")
+        return "获取失败"
+
+
+def _mask_email():
+    e = EMAIL or ""
+    if "@" in e:
+        name, domain = e.split("@", 1)
+        return f"{name[:2]}****{name[-2:]}@{domain}" if len(name) > 4 else f"{name}@{domain}"
+    return e[:2] + "****" if e else "AUTH_STATE登录"
+
+
+def send_telegram_notification(status, before, after, current_ip="未知", note=""):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        log("⚠️ Telegram 未配置，跳过通知")
+        return False
+    local_time = time.gmtime(time.time() + 8 * 3600)
+    now = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+    text = (
+        "🎰 Kerit 续期报告\n\n"
+        f"{status}\n"
+        f"📧 账号: {_mask_email()}\n"
+        f"⏱ 续期前剩余时间:{before}\n"
+        f"⏱ 续期后剩余时间:{after}\n"
+        f"🌐 续期使用IP: {current_ip}\n"
+        f"🕒 续期时间：{now}"
+    )
+    if note:
+        text += f"\n📝 {note[:200]}"
+    try:
+        import urllib.request
+        data = json.dumps({"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"}).encode()
+        req = urllib.request.Request(f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                                     data=data, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            if r.status == 200:
+                log("✅ Telegram 通知发送成功")
+                return True
+            log(f"❌ Telegram 通知失败: HTTP {r.status}")
+            return False
+    except Exception as e:
+        log(f"❌ Telegram 通知异常: {e}")
+        return False
+
+
+# ============================================================
+# 门控 decideGate（与前端 renderFree 同构，纯函数，可单测）
+# ============================================================
+
+def decide_gate(d):
+    """输入 /api/free/status 回包，输出决策 dict(decision/note/...)。
+
+    renewDisabled = capReached || atCeiling || abuse
+      capReached = renews_this_week >= renews_per_week(默认7)
+      atCeiling  = seconds_left > (max_days - 1) * 86400
+    """
+    if not d or not isinstance(d, dict):
+        return {"decision": "FALLBACK", "note": "状态回包为空"}
+    if d.get("has_server") is False:
+        return {"decision": "SKIP", "note": "名下无免费机(has_server=false)，无需续期"}
+    if d.get("has_server") is not True:
+        return {"decision": "FALLBACK", "note": "状态回包缺 has_server 字段"}
+    s = d.get("server") or {}
+    if s.get("abuse") or d.get("abuse"):
+        return {"decision": "FAIL", "note": "TOS 违规停机（按钮不渲染，永久不可续）"}
+    if s.get("suspended") and not s.get("seconds_left"):
+        return {"decision": "GO", "note": "已停机，需 heartbeat 拉起"}
+    try:
+        renews = float(s.get("renews_this_week") or 0)
+    except (TypeError, ValueError):
+        renews = 0
+    try:
+        cap = float(d.get("renews_per_week") or 7)
+    except (TypeError, ValueError):
+        cap = 7
+    try:
+        max_days = float(d.get("max_days") or 7)
+    except (TypeError, ValueError):
+        max_days = 7
+    try:
+        left = float(s.get("seconds_left") or 0)
+    except (TypeError, ValueError):
+        left = 0
+    if renews >= cap:
+        return {"decision": "SKIP", "note": f"本周次数用完({int(renews)}/{int(cap)})",
+                "left": left, "renews": renews, "cap": cap}
+    if left > (max_days - 1) * 86400:
+        return {"decision": "SKIP", "note": f"已顶满{int(max_days)}天 (剩余{round(left / 86400, 1)}天)",
+                "left": left, "renews": renews, "cap": cap}
+    return {"decision": "GO", "note": f"可续期 (剩余{round(left / 3600, 1)}h, 本周{int(renews)}/{int(cap)})",
+            "left": left, "renews": renews, "cap": cap}
+
+
+def _fmt_left(left):
+    try:
+        return f"{round(float(left) / 3600, 1)}h"
+    except (TypeError, ValueError):
+        return "?"
+
+
+# ============================================================
+# 登录态：AUTH_STATE 解析 + 无障碍 cookie
+# ============================================================
+
+def load_auth_state():
+    """读取 AUTH_STATE（内联 JSON / base64(JSON) / 文件路径），返回 storageState dict 或 None。"""
+    candidates = []
+    if AUTH_STATE_RAW and os.path.exists(AUTH_STATE_RAW):
+        try:
+            with open(AUTH_STATE_RAW, encoding="utf-8") as f:
+                candidates.append(f.read())
+        except Exception:
+            pass
+    if AUTH_STATE_RAW and AUTH_STATE_RAW not in candidates:
+        candidates.append(AUTH_STATE_RAW)
+
+    def strip_prefix(s):
+        t = (s or "").strip()
+        m = re.match(r"^(?:(?:const|let|var)\s+)?storageState\s*[:=]\s*(\{[\s\S]*\})\s*;?\s*$", t)
+        if m:
+            return m.group(1)
+        i, j = t.find("{"), t.rfind("}")
+        if i > 0 and j > i:
+            sub = t[i:j + 1]
+            try:
+                json.loads(sub)
+                return sub
+            except Exception:
+                pass
+        return t
+
+    for c in candidates:
+        cleaned = strip_prefix(c)
+        tries = [cleaned]
+        try:
+            import base64
+            tries.append(base64.b64decode(cleaned).decode("utf-8"))
+        except Exception:
+            pass
+        for t in tries:
+            try:
+                j = json.loads(t)
+                if j and (isinstance(j.get("cookies"), list) or isinstance(j.get("origins"), list)):
+                    return j
+            except Exception:
+                continue
+    if AUTH_STATE_RAW:
+        log(f"⚠️ AUTH_STATE 已配置({len(AUTH_STATE_RAW)}字)但解析失败：需纯JSON{{\"cookies\":[],\"origins\":[]}}")
+    return None
+
+
+def cookie_header_from_state(state):
+    try:
+        return "; ".join(f"{c['name']}={c['value']}" for c in state.get("cookies", []))
+    except Exception:
+        return ""
+
+
+def apply_storage_state(context, page, state):
+    """storageState 注入：优先整包 new_context 时带入；此处处理 context 已建好的情况。"""
+    try:
+        for c in state.get("cookies", []):
+            ck = {"name": c["name"], "value": c["value"],
+                  "domain": c.get("domain") or DOMAIN, "path": c.get("path") or "/"}
+            for k in ("expires", "httpOnly", "secure", "sameSite"):
+                if c.get(k) is not None and not (k == "expires" and c.get(k) == -1):
+                    ck[k] = c[k]
+            try:
+                context.add_cookies([ck])
+            except Exception:
+                continue
+    except Exception as e:
+        log(f"⚠️ cookie 注入异常: {e}")
+    # localStorage（如 hcaptcha 的 hcap_uj_e）：需先在目标域内才能写
+    try:
+        for o in state.get("origins", []):
+            origin = o.get("origin", "")
+            items = o.get("localStorage", []) or []
+            if DOMAIN not in origin or not items:
+                continue
+            page.evaluate(
+                """(items) => { for (const kv of items) {
+                    try { localStorage.setItem(kv.name, kv.value); } catch (e) {} } }""",
+                [{"name": kv.get("name"), "value": kv.get("value")} for kv in items],
+            )
+    except Exception:
+        pass
+
+
+def inject_hc_accessibility(context):
+    """注入 hCaptcha 无障碍 cookie（hc_accessibility @ .hcaptcha.com）。
+
+    种上后视觉/拖拽题直接跳过。值来自 secret HC_ACCESSIBILITY（定期刷新，见
+    dashboard.hcaptcha.com/welcome_accessibility），脚本只读 env，不自存。"""
+    if not HC_ACCESSIBILITY:
+        log("ℹ️ 未配置 HC_ACCESSIBILITY（如弹拖拽题将无法跳过）")
+        return False
+    try:
+        context.add_cookies([{
+            "name": "hc_accessibility", "value": HC_ACCESSIBILITY,
+            "domain": ".hcaptcha.com", "path": "/",
+            "expires": int(time.time()) + 3600 * 24 * 30,
+            "httpOnly": False, "secure": True, "sameSite": "None",
+        }])
+        log("✅ 已注入 hc_accessibility（无障碍豁免）")
+        return True
+    except Exception as e:
+        log(f"⚠️ 无障碍 cookie 注入失败: {e}")
+        return False
+
+
+# ============================================================
+# API 预检（requests 直调，省浏览器；CF 拦则 FALLBACK 走浏览器）
+# ============================================================
+
+def api_free_status(state):
+    if not HAS_REQUESTS:
+        return {"decision": "FALLBACK", "note": "无 requests，回退浏览器"}
+    if not state:
+        return {"decision": "FALLBACK", "note": "无登录态"}
+    try:
+        r = requests.get(f"{API_BASE}/api/free/status", headers={
+            "Accept": "application/json",
+            "Cookie": cookie_header_from_state(state),
+            "Referer": f"{API_BASE}/dashboard",
+            "User-Agent": DEFAULT_UA,
+        }, proxies=REQUESTS_PROXIES, timeout=20)
+    except Exception as e:
+        return {"decision": "FALLBACK", "note": f"预检请求异常({str(e)[:60]})，回退浏览器"}
+    if r.status_code == 401:
+        return {"decision": "FALLBACK", "note": "登录态失效(HTTP 401)，回退浏览器"}
+    if r.status_code != 200:
+        return {"decision": "FALLBACK", "note": f"HTTP {r.status_code}（可能被 CF 拦），回退浏览器"}
+    try:
+        g = decide_gate(r.json())
+        g["data"] = r.json()
+        return g
+    except Exception:
+        return {"decision": "FALLBACK", "note": "回包无法解析，回退浏览器"}
+
+
+# ============================================================
+# 浏览器（基座 open_browser 原样 + 无障碍 cookie）
+# ============================================================
+
+def open_browser(p, state=None):
+    proxy_arg = {"server": PROXY_SERVER} if IS_PROXY else None
+    ctx_kwargs = {}
+    if proxy_arg:
+        ctx_kwargs["proxy"] = proxy_arg
+    # storageState 整包优先（cookie+localStorage 一次带入）
+    state_applied = False
+    if state and isinstance(state.get("cookies"), list):
+        try:
+            ctx_kwargs["storage_state"] = state
+            state_applied = True
+        except Exception:
+            pass
+    if USING_PATCHRIGHT:
+        browser = p.chromium.launch(channel="chrome", headless=False,
+                                    args=["--disable-infobars"], proxy=proxy_arg)
+        ctx = browser.new_context(viewport=None, **ctx_kwargs)
+        page = ctx.new_page()
+        return browser, page, state_applied
+    log("⚠️ 未安装 patchright（建议 pip install patchright），退回原生 playwright，过盾能力较弱")
+    browser = p.chromium.launch(channel="chrome", headless=False,
+                                args=["--no-sandbox", "--disable-blink-features=AutomationControlled",
+                                      "--disable-infobars"])
+    ctx = browser.new_context(viewport={"width": 1920, "height": 1080},
+                              user_agent=DEFAULT_UA, **ctx_kwargs)
+    page = ctx.new_page()
+    page.add_init_script(STEALTH_JS)
+    return browser, page, state_applied
+
+
+# ============================================================
+# hCaptcha（checkbox 盲点单点 + token 轮询 + 拖拽题 fail-fast）
+# ============================================================
+
+def _get_hcaptcha_token(page):
+    """h-captcha-response token（>20 视为就绪）。"""
+    try:
+        return page.evaluate(
+            """() => {
+                const el = document.querySelector('[name="h-captcha-response"]');
+                const v = el ? (el.value || '') : '';
+                return v && v.length > 20 ? v : '';
+            }"""
+        )
+    except Exception:
+        return ""
+
+
+def _is_drag_challenge_open(page):
+    """拖拽/拼图题是否弹起（需人工/无障碍 cookie，CI 内不硬解）。"""
+    try:
+        return page.evaluate(
+            """() => {
+                const t = document.body ? document.body.innerText.slice(0, 4000) : '';
+                return t.includes('将正确的形状放入空白格中')
+                    || t.includes('选择正确的形状')
+                    || (/drag/i.test(t) && /shape/i.test(t));
+            }"""
+        )
+    except Exception:
+        return False
+
+
+def _find_visible_hcaptcha_frames(page):
+    result = []
+    try:
+        for handle in page.query_selector_all(HCAPTCHA_IFRAME_SELECTOR):
+            try:
+                box = handle.bounding_box()
+                if box and box["width"] > 10 and box["height"] > 10:
+                    result.append(handle)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return result
+
+
+def _human_click(page, x, y):
+    """人形真鼠标点击（Hiden-renew 实测时序）：预移→停→移到目标→停→down→up。"""
+    try:
+        page.mouse.move(x - random.uniform(30, 60), y + random.uniform(-8, 8))
+        time.sleep(random.uniform(0.15, 0.4))
+        page.mouse.move(x, y)
+        time.sleep(random.uniform(0.05, 0.2))
+        page.mouse.down()
+        time.sleep(random.uniform(0.04, 0.1))
+        page.mouse.up()
+        return True
+    except Exception as e:
+        log(f"⚠️ 鼠标点击异常: {e}")
+        return False
+
+
+def hcaptcha_blind_pass(page, timeout=60):
+    """hCaptcha checkbox 盲点单点：iframe 盒坐标（复选框约框内左侧 x≈18~34，垂直居中）。
+
+    毒化铁律：事先只做轻量 iframe 盒读取；单点只打一次；之后只轮询 token，不再点。
+    返回 True（token 就绪）/ 'DRAG'（拖拽题弹起，转人工）/ False（超时）。"""
+    if _get_hcaptcha_token(page):
+        log("✅ hCaptcha token 已就绪，无需点击")
+        return True
+    frames = _find_visible_hcaptcha_frames(page)
+    if not frames:
+        log("ℹ️ 未检测到 hCaptcha 验证框，无需验证。")
+        return True
+    try:
+        box = frames[-1].bounding_box()
+    except Exception:
+        box = None
+    if not box:
+        log("⚠️ 拿不到验证框坐标，跳过点击。")
+        return False
+    x = box["x"] + random.uniform(18, 34)
+    y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
+    log(f"🖱️ 盲点点击 hCaptcha checkbox（iframe 盒 {int(box['width'])}x{int(box['height'])}）...")
+    if not _human_click(page, x, y):
+        return False
+    start = time.time()
+    while time.time() - start < timeout:
+        if _get_hcaptcha_token(page):
+            log("✅ hCaptcha 验证通过！")
+            return True
+        if _is_drag_challenge_open(page):
+            log("🧩 拖拽/拼图题弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
+            try:
+                page.screenshot(path="kerit-drag.png")
+            except Exception:
+                pass
+            return "DRAG"
+        time.sleep(2)
+    log("❌ hCaptcha 验证超时。")
+    return False
+
+
+# ============================================================
+# Kerit 业务：登录 / 子页 / 页内状态 / heartbeat
+# ============================================================
+
+def _is_logged_in(page):
+    try:
+        url = page.url or ""
+        if DOMAIN not in url:
+            return False
+        if "/auth/login" in url or "/login" in url:
+            return False
+        txt = page.evaluate("() => (document.body.innerText || '').slice(0, 3000)") or ""
+        return bool(re.search(r"Systems Online|Free Hosting|My Servers", txt, re.I))
+    except Exception:
+        return False
+
+
+def login(page, state, state_applied=False):
+    # 1. 登录态注入（context 建时已带 storage_state 则只补 localStorage）
+    if state:
+        log("📇 尝试登录态注入...")
+        try:
+            if not state_applied:
+                apply_storage_state(page.context, page, state)
+            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+            time.sleep(3)
+            if _is_logged_in(page):
+                log("✅ 登录态登录成功！")
+                return True
+            log("❌ 登录态失效，请更换")
+        except Exception as e:
+            log(f"⚠️ 登录态尝试异常: {e}")
+    # 2. 账密登录（best-effort：登录页结构以实测为准）
+    if not EMAIL or not PASSWORD:
+        return False
+    log("💣 尝试账号密码登录...")
+    try:
+        page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
+        time.sleep(2)
+        user_input = page.locator('input[type="email"], input[name*="email" i]').first
+        pwd_input = page.locator('input[type="password"]').first
+        try:
+            user_input.wait_for(state="visible", timeout=20000)
+        except Exception:
+            log("❌ 登录表单未出现。")
+            page.screenshot(path="login_fail.png")
+            return False
+        user_input.fill(EMAIL, timeout=10000)
+        human_delay(0.6, 1.2)
+        pwd_input.fill(PASSWORD, timeout=10000)
+        human_delay(1.0, 2.0)
+        try:
+            page.click('button[type="submit"]', timeout=8000)
+        except Exception:
+            user_input.press("Enter")
+        time.sleep(3)
+        if _is_logged_in(page):
+            log("✅ 账号密码登录成功！")
+            return True
+        log("❌ 登录失败。")
+        page.screenshot(path="login_fail.png")
+        return False
+    except Exception as e:
+        log(f"❌ 登录异常: {e}")
+        try:
+            page.screenshot(path="login_fail.png")
+        except Exception:
+            pass
+        return False
+
+
+def goto_free_hosting(page):
+    """dashboard 首页是总览，免费机卡片在 Free Hosting 子页。"""
+    try:
+        if page.locator("#free-renew-btn, #free-body").first.is_visible(timeout=2000):
+            return True
+    except Exception:
+        pass
+    try:
+        nav = page.locator('aside a:has-text("Free Hosting"), nav a:has-text("Free Hosting")').first
+        nav.wait_for(state="visible", timeout=10000)
+        nav.click(timeout=5000)
+        log("👆 已进入 Free Hosting 子页")
+    except Exception as e:
+        log(f"⚠️ 未找到 Free Hosting 导航: {str(e)[:100]}")
+        return False
+    try:
+        page.locator("#free-body, #page-free").first.wait_for(state="attached", timeout=15000)
+    except Exception:
+        pass
+    time.sleep(2)
+    return True
+
+
+def page_free_status(page):
+    """页内读状态（页内 fetch 自动带 kguard 头+cookie，结果最准）。"""
+    try:
+        return page.evaluate(
+            """async () => {
+                try {
+                    const r = await fetch('/api/free/status', {credentials: 'same-origin'});
+                    const j = await r.json().catch(() => ({}));
+                    return {ok: r.ok, status: r.status, data: j};
+                } catch (e) { return {ok: false, status: 0, data: {}, error: String(e).slice(0, 100)}; }
+            }"""
+        )
+    except Exception as e:
+        return {"ok": False, "status": 0, "data": {}, "error": str(e)[:100]}
+
+
+def renew_heartbeat(page, require_captcha=False):
+    """单次 heartbeat：等按钮→读hint→等使能→hCaptcha→真鼠标点击→toast+seconds_left复核。
+
+    返回 (result, before, after, note)，result ∈ SUCCESS / PENDING / NO_BUTTON / FAIL / DRAG。"""
+    log("➡ 进入 heartbeat 续期流程...")
+    st0 = page_free_status(page)
+    g0 = decide_gate(st0["data"]) if st0.get("ok") else {"decision": "FALLBACK", "note": "页内状态读取失败"}
+    before = _fmt_left((st0.get("data", {}).get("server") or {}).get("seconds_left")) if st0.get("ok") else "?"
+    log(f"⏱️ 续期前剩余: {before} | 门控: {g0['decision']}({g0['note']})")
+    if g0["decision"] == "SKIP":
+        return ("PENDING", before, before, g0["note"])
+    if g0["decision"] == "FAIL":
+        try:
+            page.screenshot(path="kerit-abuse.png")
+        except Exception:
+            pass
+        return ("FAIL", before, before, g0["note"])
+
+    if DRY_RUN:
+        return ("PENDING", before, before, "DRY_RUN 演练，未点击")
+
+    btn = page.locator("#free-renew-btn")
+    try:
+        btn.wait_for(state="attached", timeout=15000)
+    except Exception:
+        log("❌ 按钮不存在（疑似 TOS 违规/未渲染）。")
+        try:
+            page.screenshot(path="kerit-nobutton.png")
+        except Exception:
+            pass
+        return ("NO_BUTTON", before, before, "按钮不存在（疑似 TOS 违规/未渲染，需人工确认）")
+    try:
+        hint = page.locator(".fh-hint").first.inner_text(timeout=5000)
+    except Exception:
+        hint = ""
+    if hint:
+        log(f"📝 页面提示: {hint[:120]}")
+
+    try:
+        early_dis = btn.is_disabled()
+    except Exception:
+        early_dis = None
+    if early_dis and re.search(r"topped up|weekly heartbeats used", hint, re.I):
+        log(f"⏳ {hint[:100]}")
+        return ("PENDING", before, before, hint[:100])
+
+    try:
+        page.wait_for_function(
+            "() => { const b = document.getElementById('free-renew-btn'); return b && !b.disabled; }",
+            timeout=30000)
+        log("🔘 按钮已使能")
+    except Exception:
+        log("⏳ 按钮持续 disabled（周次数用完或已顶满）。")
+        try:
+            page.screenshot(path="kerit-disabled.png")
+        except Exception:
+            pass
+        return ("PENDING", before, before,
+                f"按钮持续 disabled: {hint[:100]}" if hint else "按钮持续 disabled（周次数用完或已顶满）")
+
+    # hCaptcha：checkbox 盲点单点拿 token；拖拽题直接 DRAG 转人工
+    need_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
+    if need_captcha:
+        log("🛡️ 本次需要验证，处理 hCaptcha checkbox…")
+        try:
+            page.screenshot(path="kerit-captcha.png")
+        except Exception:
+            pass
+        cap = hcaptcha_blind_pass(page, timeout=60)
+        if cap == "DRAG":
+            return ("DRAG", before, before, "拖拽/拼图题弹起，需人工或刷新无障碍 cookie")
+        if cap is not True:
+            log("⚠️ 未拿到验证 token，仍将尝试点击，由页内逻辑判定...")
+    try:
+        page.screenshot(path="kerit-before-click.png")
+    except Exception:
+        pass
+
+    # 真鼠标点击按钮中心（trusted 事件）；被遮挡时回退 JS 直触
+    try:
+        btn.scroll_into_view_if_needed(timeout=5000)
+    except Exception:
+        pass
+    try:
+        box = btn.bounding_box(timeout=5000)
+    except Exception:
+        box = None
+    clicked = False
+    if box:
+        clicked = _human_click(page, box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    if not clicked:
+        log("⚠️ 真鼠标点击失败，改用 JS 直触...")
+        try:
+            clicked = page.evaluate(
+                "() => { const b = document.getElementById('free-renew-btn');"
+                " if (!b) return false; b.click(); return true; }")
+        except Exception:
+            clicked = False
+    if not clicked:
+        try:
+            page.screenshot(path="kerit-error.png")
+        except Exception:
+            pass
+        return ("NO_BUTTON", before, before, "点击时按钮已消失")
+    log("👆 已点击 Send a heartbeat")
+    time.sleep(4)
+    try:
+        page.screenshot(path="kerit-after-click.png")
+    except Exception:
+        pass
+
+    try:
+        body = (page.evaluate("() => (document.body.innerText || '').slice(0, 4000)") or "")
+    except Exception:
+        body = ""
+    low = body.lower()
+    if re.search(r"please complete the human check", body, re.I):
+        return ("FAIL", before, before, "需要人工验证，本次无法自动续期")
+    if re.search(r"please wait a moment|too many|rate limit", low):
+        return ("PENDING", before, before, "触发限流/冷却，下次再试")
+
+    time.sleep(3)
+    st1 = page_free_status(page)
+    left0 = float((st0.get("data", {}).get("server") or {}).get("seconds_left") or float("nan")) if st0.get("ok") else float("nan")
+    left1 = float((st1.get("data", {}).get("server") or {}).get("seconds_left") or float("nan")) if st1.get("ok") else float("nan")
+    after = _fmt_left(left1) if st1.get("ok") else "未读取到"
+    log(f"🔍 复核: {before} ➔ {after}")
+    try:
+        page.screenshot(path="kerit-verify.png")
+    except Exception:
+        pass
+    import math
+    if (re.search(r"heartbeat sent|\+1 day", body, re.I)
+            or (math.isfinite(left0) and math.isfinite(left1) and left1 - left0 > 80000)):
+        log("🎉 续期成功")
+        return ("SUCCESS", before, after, "Heartbeat sent — +1 day")
+    if re.search(r"could not renew|not yet|all .* weekly heartbeats used|topped up", low):
+        return ("PENDING", before, after, "未到续期窗口/次数用完")
+    try:
+        page.screenshot(path="kerit-fail.png")
+    except Exception:
+        pass
+    return ("FAIL", before, after, "点击完成但未能确认入账")
+
+
+def dump_state_file(context, name="storage-state-final.json"):
+    try:
+        st = context.storage_state(path=name)
+        log(f"💾 登录态已导出 {name} ({len(json.dumps(st))} bytes)")
+        return json.dumps(st)
+    except Exception as e:
+        log(f"⚠️ 导出登录态失败: {e}")
+        return None
+
+
+def update_github_secret(name, value):
+    if not GH_TOKEN or not os.environ.get("GITHUB_REPOSITORY"):
+        log("ℹ️ 未提供 GH_TOKEN/GITHUB_REPOSITORY，跳过回写 Secret")
+        return False
+    try:
+        subprocess.run(["gh", "secret", "set", name, "--body", value,
+                        "--repo", os.environ["GITHUB_REPOSITORY"]],
+                       env={**os.environ, "GH_TOKEN": GH_TOKEN}, timeout=60, check=True)
+        log(f"✅ 已更新 Secret: {name}")
+        return True
+    except Exception as e:
+        log(f"⚠️ gh CLI 写入失败: {str(e)[:200]}")
+        return False
+
+
+# ============================================================
+# 自检（无依赖可跑）：decide_gate 用例
+# ============================================================
+
+def run_selftest():
+    cases = [
+        ({}, "FALLBACK"),
+        ({"has_server": False}, "SKIP"),
+        ({"has_server": True, "server": {"abuse": True}}, "FAIL"),
+        ({"has_server": True, "renews_per_week": 7, "max_days": 7,
+          "server": {"renews_this_week": 7, "seconds_left": 3600}}, "SKIP"),
+        ({"has_server": True, "renews_per_week": 7, "max_days": 7,
+          "server": {"renews_this_week": 2, "seconds_left": 7 * 86400}}, "SKIP"),
+        ({"has_server": True, "renews_per_week": 7, "max_days": 7,
+          "server": {"renews_this_week": 2, "seconds_left": 3600}}, "GO"),
+        ({"has_server": True, "server": {"suspended": True, "seconds_left": 0}}, "GO"),
+    ]
+    passed = 0
+    for i, (inp, want) in enumerate(cases, 1):
+        got = decide_gate(inp)["decision"]
+        ok = got == want
+        passed += ok
+        print(f"[{'PASS' if ok else 'FAIL'}] case{i}: want={want} got={got}")
+    print(f"\nselftest: {passed}/{len(cases)} passed")
+    sys.exit(0 if passed == len(cases) else 1)
+
+
+def main():
+    log(f"🔍 凭证检测: AUTH_STATE={'已配置' if AUTH_STATE_RAW else '未配置'}, "
+        f"EMAIL={'已配置' if EMAIL else '未配置'}, PASSWORD={'已配置' if PASSWORD else '未配置'}, "
+        f"HC_ACCESSIBILITY={'已配置' if HC_ACCESSIBILITY else '未配置'}")
+    if sync_playwright is None:
+        log("❌ 未安装 patchright/playwright（pip install patchright）")
+        sys.exit(1)
+    state = load_auth_state()
+    if not state and not (EMAIL and PASSWORD):
+        log("❌ 缺少登录凭证（AUTH_STATE 或 KERIT_EMAIL+KERIT_PASSWORD）")
+        sys.exit(1)
+
+    log(f"⚙️ 代理: {'已启用 ' + PROXY_SERVER if IS_PROXY else '直连模式'}")
+    current_ip = get_current_ip(PROXY_SERVER)
+    log(f"🎯 当前出口IP: {current_ip}")
+
+    # 1) API 预检优先：SKIP/FAIL 直接汇报退出，不启动浏览器
+    log("📡 API 预检中（capReached/atCeiling/abuse 门控，未到期免开浏览器）…")
+    pre = api_free_status(state)
+    log(f"📡 预检: {pre['decision']}({pre['note']})")
+    if pre["decision"] == "SKIP":
+        send_telegram_notification("⏳ 未到续期时间", _fmt_left(pre.get("left")), "—", current_ip, pre["note"])
+        sys.exit(0)
+    if pre["decision"] == "FAIL":
+        send_telegram_notification("❌ 续期失败", "?", "?", current_ip, pre["note"])
+        sys.exit(1)
+
+    with sync_playwright() as p:
+        browser = None
+        try:
+            log("🚀 启动反检测内核浏览器...")
+            browser, page, state_applied = open_browser(p, state)
+            inject_hc_accessibility(page.context)
+
+            if not login(page, state, state_applied):
+                send_telegram_notification("❌ 续期失败", "未知", "未知", current_ip, "登录失败")
+                sys.exit(1)
+            dumped = dump_state_file(page.context)
+            if dumped and AUTO_UPDATE_STATE and GH_TOKEN:
+                update_github_secret("AUTH_STATE", dumped)
+
+            if not goto_free_hosting(page):
+                send_telegram_notification("❌ 续期失败", "未知", "未知", current_ip, "未找到 Free Hosting 入口")
+                sys.exit(1)
+
+            result, before, after, note = renew_heartbeat(page)
+
+            status_map = {"SUCCESS": "✅ 续期成功", "PENDING": "⏳ 未到续期时间",
+                          "NO_BUTTON": "❌ 续期失败", "FAIL": "❌ 续期失败",
+                          "DRAG": "🧩 需人工验证"}
+            send_telegram_notification(status_map.get(result, result), before, after, current_ip, note)
+            dump_state_file(page.context)
+            sys.exit(0 if result in ("SUCCESS", "PENDING") else 1)
+        except Exception as e:
+            log(f"❌ 运行出错: {e}")
+            sys.exit(1)
+        finally:
+            if browser:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        run_selftest()
+    main()
