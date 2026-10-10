@@ -82,6 +82,7 @@ DRY_RUN = _env("DRY_RUN", default="false").lower() in ("1", "true", "yes", "y", 
 BASE_URL = _env("DASHBOARD_URL", default="https://billing.kerit.cloud/dashboard").rstrip("/")
 API_BASE = _env("API_BASE", default="https://billing.kerit.cloud").rstrip("/")
 DOMAIN = "billing.kerit.cloud"
+SHOT_DIR = _env("SHOT_DIR", default="screenshots")
 
 # --- 代理配置（eooce 约定：只读 IS_PROXY / PROXY_SERVER，由 workflow 写入 GITHUB_ENV）---
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
@@ -104,6 +105,17 @@ def log(message):
 
 def human_delay(a=3.0, b=7.0):
     time.sleep(random.uniform(a, b))
+
+
+def safe_shot(page, name):
+    """截图统一落 SHOT_DIR（供 CI artifact 收集），失败静默。"""
+    try:
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        p = os.path.join(SHOT_DIR, name if name.endswith(".png") else name + ".png")
+        page.screenshot(path=p, timeout=8000)
+        return p
+    except Exception:
+        return None
 
 
 STEALTH_JS = """
@@ -555,14 +567,14 @@ def hcaptcha_blind_pass(page, timeout=60):
         if _is_drag_challenge_open(page, base_h):
             log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
             try:
-                page.screenshot(path="kerit-drag.png")
+                safe_shot(page, "kerit-drag.png")
             except Exception:
                 pass
             return "DRAG"
         time.sleep(2)
     log("❌ hCaptcha 验证超时。")
     try:
-        page.screenshot(path="kerit-captcha-timeout.png")
+        safe_shot(page, "kerit-captcha-timeout.png")
     except Exception:
         pass
     return False
@@ -613,7 +625,7 @@ def login(page, state, state_applied=False):
             user_input.wait_for(state="visible", timeout=20000)
         except Exception:
             log("❌ 登录表单未出现。")
-            page.screenshot(path="login_fail.png")
+            safe_shot(page, "login_fail.png")
             return False
         user_input.fill(EMAIL, timeout=10000)
         human_delay(0.6, 1.2)
@@ -628,12 +640,12 @@ def login(page, state, state_applied=False):
             log("✅ 账号密码登录成功！")
             return True
         log("❌ 登录失败。")
-        page.screenshot(path="login_fail.png")
+        safe_shot(page, "login_fail.png")
         return False
     except Exception as e:
         log(f"❌ 登录异常: {e}")
         try:
-            page.screenshot(path="login_fail.png")
+            safe_shot(page, "login_fail.png")
         except Exception:
             pass
         return False
@@ -691,7 +703,7 @@ def renew_heartbeat(page, require_captcha=False):
         return ("PENDING", before, before, g0["note"])
     if g0["decision"] == "FAIL":
         try:
-            page.screenshot(path="kerit-abuse.png")
+            safe_shot(page, "kerit-abuse.png")
         except Exception:
             pass
         return ("FAIL", before, before, g0["note"])
@@ -705,7 +717,7 @@ def renew_heartbeat(page, require_captcha=False):
     except Exception:
         log("❌ 按钮不存在（疑似 TOS 违规/未渲染）。")
         try:
-            page.screenshot(path="kerit-nobutton.png")
+            safe_shot(page, "kerit-nobutton.png")
         except Exception:
             pass
         return ("NO_BUTTON", before, before, "按钮不存在（疑似 TOS 违规/未渲染，需人工确认）")
@@ -732,7 +744,7 @@ def renew_heartbeat(page, require_captcha=False):
     except Exception:
         log("⏳ 按钮持续 disabled（周次数用完或已顶满）。")
         try:
-            page.screenshot(path="kerit-disabled.png")
+            safe_shot(page, "kerit-disabled.png")
         except Exception:
             pass
         return ("PENDING", before, before,
@@ -743,7 +755,7 @@ def renew_heartbeat(page, require_captcha=False):
     if need_captcha:
         log("🛡️ 本次需要验证，处理 hCaptcha checkbox…")
         try:
-            page.screenshot(path="kerit-captcha.png")
+            safe_shot(page, "kerit-captcha.png")
         except Exception:
             pass
         cap = hcaptcha_blind_pass(page, timeout=60)
@@ -752,7 +764,7 @@ def renew_heartbeat(page, require_captcha=False):
         if cap is not True:
             log("⚠️ 未拿到验证 token，仍将尝试点击，由页内逻辑判定...")
     try:
-        page.screenshot(path="kerit-before-click.png")
+        safe_shot(page, "kerit-before-click.png")
     except Exception:
         pass
 
@@ -778,14 +790,14 @@ def renew_heartbeat(page, require_captcha=False):
             clicked = False
     if not clicked:
         try:
-            page.screenshot(path="kerit-error.png")
+            safe_shot(page, "kerit-error.png")
         except Exception:
             pass
         return ("NO_BUTTON", before, before, "点击时按钮已消失")
     log("👆 已点击 Send a heartbeat")
     time.sleep(4)
     try:
-        page.screenshot(path="kerit-after-click.png")
+        safe_shot(page, "kerit-after-click.png")
     except Exception:
         pass
 
@@ -806,7 +818,7 @@ def renew_heartbeat(page, require_captcha=False):
     after = _fmt_left(left1) if st1.get("ok") else "未读取到"
     log(f"🔍 复核: {before} ➔ {after}")
     try:
-        page.screenshot(path="kerit-verify.png")
+        safe_shot(page, "kerit-verify.png")
     except Exception:
         pass
     import math
@@ -817,7 +829,7 @@ def renew_heartbeat(page, require_captcha=False):
     if re.search(r"could not renew|not yet|all .* weekly heartbeats used|topped up", low):
         return ("PENDING", before, after, "未到续期窗口/次数用完")
     try:
-        page.screenshot(path="kerit-fail.png")
+        safe_shot(page, "kerit-fail.png")
     except Exception:
         pass
     return ("FAIL", before, after, "点击完成但未能确认入账")
@@ -825,7 +837,9 @@ def renew_heartbeat(page, require_captcha=False):
 
 def dump_state_file(context, name="storage-state-final.json"):
     try:
-        st = context.storage_state(path=name)
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        fp = os.path.join(SHOT_DIR, name)
+        st = context.storage_state(path=fp)
         log(f"💾 登录态已导出 {name} ({len(json.dumps(st))} bytes)")
         return json.dumps(st)
     except Exception as e:
