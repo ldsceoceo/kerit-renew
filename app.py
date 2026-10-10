@@ -202,8 +202,10 @@ def decide_gate(d):
     if d.get("has_server") is not True:
         return {"decision": "FALLBACK", "note": "状态回包缺 has_server 字段"}
     s = d.get("server") or {}
-    if s.get("abuse") or d.get("abuse"):
-        return {"decision": "FAIL", "note": "TOS 违规停机（按钮不渲染，永久不可续）"}
+    # 注意：server 里没有 abuse 字段（录制实测），TOS 违规看 abuse_suspended/suspend_reason
+    if s.get("abuse") or d.get("abuse") or s.get("abuse_suspended"):
+        reason = s.get("suspend_reason") or "TOS 违规停机（按钮不渲染，永久不可续）"
+        return {"decision": "FAIL", "note": reason}
     if s.get("suspended") and not s.get("seconds_left"):
         return {"decision": "GO", "note": "已停机，需 heartbeat 拉起"}
     try:
@@ -747,7 +749,19 @@ def renew_heartbeat(page, require_captcha=False):
     if DRY_RUN:
         return ("PENDING", before, before, "DRY_RUN 演练，未点击")
 
+    # 录制 SOP Step 2：先点 #free-body 展开服务器卡片，否则 heartbeat 区不渲染
     btn = page.locator("#free-renew-btn")
+    try:
+        card = page.locator("#free-body").first
+        card.scroll_into_view_if_needed(timeout=5000)
+        # 按钮还没出来才点卡片展开，避免多余点击
+        if not btn.is_visible(timeout=2000):
+            card.click(timeout=5000)
+            log("👆 已点击服务器卡片展开 heartbeat 区")
+            time.sleep(2)
+    except Exception as e:
+        log(f"⚠️ 展开卡片跳过: {str(e)[:80]}")
+
     try:
         btn.wait_for(state="attached", timeout=15000)
     except Exception:
@@ -917,6 +931,8 @@ def run_selftest():
         ({"has_server": True, "renews_per_week": 7, "max_days": 7,
           "server": {"renews_this_week": 2, "seconds_left": 3600}}, "GO"),
         ({"has_server": True, "server": {"suspended": True, "seconds_left": 0}}, "GO"),
+        ({"has_server": True, "server": {"abuse_suspended": True,
+          "suspend_reason": "TOS"}}, "FAIL"),
     ]
     passed = 0
     for i, (inp, want) in enumerate(cases, 1):
