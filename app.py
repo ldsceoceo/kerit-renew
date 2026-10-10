@@ -750,19 +750,22 @@ def renew_heartbeat(page, require_captcha=False):
         return ("PENDING", before, before,
                 f"按钮持续 disabled: {hint[:100]}" if hint else "按钮持续 disabled（周次数用完或已顶满）")
 
-    # hCaptcha：checkbox 盲点单点拿 token；拖拽题直接 DRAG 转人工
-    need_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
-    if need_captcha:
-        log("🛡️ 本次需要验证，处理 hCaptcha checkbox…")
-        try:
-            safe_shot(page, "kerit-captcha.png")
-        except Exception:
-            pass
+    # hCaptcha：页面为准（API 的 require_captcha 常为 false，但框子实际在）。
+    # 只要验证框可见且未通过，就先过盾再点按钮，否则页内直接 toast 劝退。
+    api_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
+    widget_visible = len(_find_visible_hcaptcha_frames(page)) > 0
+    already_passed = _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page)
+    if (api_captcha or widget_visible) and not already_passed:
+        log("🛡️ 处理 hCaptcha checkbox（API 标记:"
+            f"{api_captcha}，框体可见:{widget_visible}）…")
+        safe_shot(page, "kerit-captcha.png")
         cap = hcaptcha_blind_pass(page, timeout=60)
         if cap == "DRAG":
             return ("DRAG", before, before, "拖拽/拼图题弹起，需人工或刷新无障碍 cookie")
         if cap is not True:
-            log("⚠️ 未拿到验证 token，仍将尝试点击，由页内逻辑判定...")
+            log("⚠️ 未确认验证通过，仍将尝试点击，由页内逻辑判定...")
+    elif already_passed:
+        log("✅ hCaptcha 已通过（token/对钩就绪），直接点续期")
     try:
         safe_shot(page, "kerit-before-click.png")
     except Exception:
