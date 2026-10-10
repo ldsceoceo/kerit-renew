@@ -34,8 +34,8 @@ import json
 import random
 import subprocess
 
-# 本地 win 控制台多为 GBK，直接 print emoji 会 UnicodeEncodeError；
-# CI 为 UTF-8。统一重配为 utf-8/replace：本地不崩，CI 无影响。
+                                                       
+                                             
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -60,7 +60,7 @@ except ImportError:
     HAS_REQUESTS = False
 
 
-# --- 环境变量（kerit 原名优先）---
+                         
 def _env(*names, default=""):
     for n in names:
         v = (os.environ.get(n) or "").strip()
@@ -71,8 +71,8 @@ def _env(*names, default=""):
 
 EMAIL = _env("KERIT_EMAIL", "EMAIL")
 PASSWORD = _env("KERIT_PASSWORD", "PASSWORD")
-AUTH_STATE_RAW = _env("AUTH_STATE", "AUTH_STATE_FILE")  # 内联 JSON 或文件路径都行，load 时分辨
-HC_ACCESSIBILITY = _env("HC_ACCESSIBILITY")  # hc_accessibility cookie 值（无障碍豁免）
+AUTH_STATE_RAW = _env("AUTH_STATE", "AUTH_STATE_FILE")                            
+HC_ACCESSIBILITY = _env("HC_ACCESSIBILITY")                                    
 GH_TOKEN = _env("GH_TOKEN")
 AUTO_UPDATE_STATE = _env("AUTO_UPDATE_STATE", default="false").lower() in ("1", "true", "yes", "y", "on")
 TG_CHAT_ID = _env("TG_CHAT_ID")
@@ -84,15 +84,15 @@ API_BASE = _env("API_BASE", default="https://billing.kerit.cloud").rstrip("/")
 DOMAIN = "billing.kerit.cloud"
 SHOT_DIR = _env("SHOT_DIR", default="screenshots")
 
-# --- 代理配置（eooce 约定：只读 IS_PROXY / PROXY_SERVER，由 workflow 写入 GITHUB_ENV）---
+                                                                           
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER") or "http://127.0.0.1:1081"
 REQUESTS_PROXIES = {"http": PROXY_SERVER, "https": PROXY_SERVER} if IS_PROXY else None
 
 HCAPTCHA_IFRAME_SELECTOR = 'iframe[src*="hcaptcha.com"]'
 
-# 盲点校准（录制铁证 + 截图互证）：checkbox 在 iframe 框内左上，
-# frame-relative 约 (29, 39)。中英文 widget 行高差几个像素，漂了调这两个数。
+                                           
+                                                       
 HC_BLIND_DX = 29
 HC_BLIND_DY = 39
 
@@ -131,7 +131,7 @@ try {
 
 
 # ============================================================
-# 基础：IP / TG（eooce 风，Kerit 版文案：前后剩余时间）
+                                      
 # ============================================================
 
 def get_current_ip(proxy_server=None):
@@ -190,7 +190,7 @@ def send_telegram_notification(status, before, after, current_ip="未知", note=
 
 
 # ============================================================
-# 门控 decideGate（与前端 renderFree 同构，纯函数，可单测）
+                                          
 # ============================================================
 
 def decide_gate(d):
@@ -207,7 +207,7 @@ def decide_gate(d):
     if d.get("has_server") is not True:
         return {"decision": "FALLBACK", "note": "状态回包缺 has_server 字段"}
     s = d.get("server") or {}
-    # 注意：server 里没有 abuse 字段（录制实测），TOS 违规看 abuse_suspended/suspend_reason
+                                                                         
     if s.get("abuse") or d.get("abuse") or s.get("abuse_suspended"):
         reason = s.get("suspend_reason") or "TOS 违规停机（按钮不渲染，永久不可续）"
         return {"decision": "FAIL", "note": reason}
@@ -247,7 +247,7 @@ def _fmt_left(left):
 
 
 # ============================================================
-# 登录态：AUTH_STATE 解析 + 无障碍 cookie
+                                
 # ============================================================
 
 def load_auth_state():
@@ -319,7 +319,7 @@ def apply_storage_state(context, page, state):
                 continue
     except Exception as e:
         log(f"⚠️ cookie 注入异常: {e}")
-    # localStorage（如 hcaptcha 的 hcap_uj_e）：需先在目标域内才能写
+                                                     
     try:
         for o in state.get("origins", []):
             origin = o.get("origin", "")
@@ -358,7 +358,7 @@ def inject_hc_accessibility(context):
 
 
 # ============================================================
-# API 预检（requests 直调，省浏览器；CF 拦则 FALLBACK 走浏览器）
+                                              
 # ============================================================
 
 def api_free_status(state):
@@ -388,7 +388,7 @@ def api_free_status(state):
 
 
 # ============================================================
-# 浏览器（基座 open_browser 原样 + 无障碍 cookie）
+                                      
 # ============================================================
 
 def open_browser(p, state=None):
@@ -396,7 +396,7 @@ def open_browser(p, state=None):
     ctx_kwargs = {}
     if proxy_arg:
         ctx_kwargs["proxy"] = proxy_arg
-    # storageState 整包优先（cookie+localStorage 一次带入）
+                                                 
     state_applied = False
     if state and isinstance(state.get("cookies"), list):
         try:
@@ -405,8 +405,8 @@ def open_browser(p, state=None):
         except Exception:
             pass
     if USING_PATCHRIGHT:
-        # --window-size 钉死窗口（xvfb 屏幕虽是 1920x1080，窗口默认只有 ~1280 宽；
-        # 钉死后每次视口一致，截图坐标可移植复盘）。viewport=None 跟随窗口。
+                                                                
+                                                  
         browser = p.chromium.launch(channel="chrome", headless=False,
                                     args=["--disable-infobars",
                                           "--window-size=1920,1080"], proxy=proxy_arg)
@@ -425,7 +425,7 @@ def open_browser(p, state=None):
 
 
 # ============================================================
-# hCaptcha（checkbox 盲点单点 + token 轮询 + 拖拽题 fail-fast）
+                                                    
 # ============================================================
 
 def _get_hcaptcha_token(page):
@@ -527,18 +527,38 @@ def _is_drag_challenge_open(page, base_h=0):
 
 
 def _find_visible_hcaptcha_frames(page):
+    """可见且在视口内的 hCaptcha iframe（场外待命的框一律排除）。"""
     result = []
+    try:
+        vw = page.evaluate("() => window.innerWidth") or 1920
+        vh = page.evaluate("() => window.innerHeight") or 1080
+    except Exception:
+        vw, vh = 1920, 1080
     try:
         for handle in page.query_selector_all(HCAPTCHA_IFRAME_SELECTOR):
             try:
                 box = handle.bounding_box()
-                if box and box["width"] > 10 and box["height"] > 10:
+                if not box or box["width"] <= 10 or box["height"] <= 10:
+                    continue
+                                                      
+                cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+                if -50 <= cx <= vw + 50 and -50 <= cy <= vh + 50:
                     result.append(handle)
             except Exception:
                 continue
     except Exception:
         pass
     return result
+
+
+def _frame_box(page, frame):
+    """含 #checkbox 的那个 frame 的 iframe 盒（frame.frame_element 精确定位，
+    不再猜 handles[-1] 是哪个框）。"""
+    try:
+        handle = frame.frame_element()
+        return handle.bounding_box() if handle else None
+    except Exception:
+        return None
 
 
 def _human_click(page, x, y):
@@ -584,22 +604,27 @@ def hcaptcha_blind_pass(page, wait_first=60, wait_retry=30, max_rounds=2):
         return True
     base_h = _hcaptcha_max_frame_h(page)
     for rnd in range(1, max_rounds + 1):
-        # 等 checkbox 渲染（widget 脚本慢；poll 到即走，不等满）
+                                                
         frame = _wait_checkbox_frame(page, timeout=wait_first if rnd == 1 else wait_retry)
         if frame is None:
             log(f"⚠️ 第 {rnd} 轮：checkbox 迟迟未渲染，跳过本轮")
             continue
-        # 1) 盲点坐标先打（校准偏移 + 少量抖动，保持人形）
-        try:
-            handles = _find_visible_hcaptcha_frames(page)
-            box = handles[-1].bounding_box() if handles else None
-        except Exception:
-            box = None
+                                      
+                                                           
+        box = _frame_box(page, frame)
         if box:
             x = box["x"] + HC_BLIND_DX + random.uniform(-3, 3)
             y = box["y"] + HC_BLIND_DY + random.uniform(-3, 3)
-            log(f"🖱️ 第 {rnd} 轮盲点 ({int(x)},{int(y)}) [偏移+{HC_BLIND_DX}+{HC_BLIND_DY}]...")
-            _human_click(page, x, y)
+            try:
+                vw = page.evaluate("() => window.innerWidth") or 1920
+                vh = page.evaluate("() => window.innerHeight") or 1080
+            except Exception:
+                vw, vh = 1920, 1080
+            if not (0 <= x <= vw and 0 <= y <= vh):
+                log(f"⚠️ 盲点 ({int(x)},{int(y)}) 在视口外，跳过（框定位异常）")
+            else:
+                log(f"🖱️ 第 {rnd} 轮盲点 ({int(x)},{int(y)}) [偏移+{HC_BLIND_DX}+{HC_BLIND_DY}]...")
+                _human_click(page, x, y)
             r = _poll_captcha_result(page, base_h, 20)
             if r is True:
                 log("✅ hCaptcha 验证通过！（盲点命中）")
@@ -608,7 +633,7 @@ def hcaptcha_blind_pass(page, wait_first=60, wait_retry=30, max_rounds=2):
                 log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
                 safe_shot(page, "kerit-drag.png")
                 return "DRAG"
-        # 2) 元素盒中心坐标（#checkbox 28x28 稳定 div）
+                                            
         try:
             ebox = frame.locator("#checkbox").first.bounding_box(timeout=5000)
         except Exception:
@@ -625,7 +650,7 @@ def hcaptcha_blind_pass(page, wait_first=60, wait_retry=30, max_rounds=2):
                 log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
                 safe_shot(page, "kerit-drag.png")
                 return "DRAG"
-        # 3) 元素直点收尾（走 CDP 可信事件）
+                               
         try:
             frame.locator("#checkbox").first.click(timeout=5000)
             log(f"🖱️ 第 {rnd} 轮元素直点收尾")
@@ -647,7 +672,7 @@ def hcaptcha_blind_pass(page, wait_first=60, wait_retry=30, max_rounds=2):
 
 
 # ============================================================
-# Kerit 业务：登录 / 子页 / 页内状态 / heartbeat
+                                     
 # ============================================================
 
 def _is_logged_in(page):
@@ -664,7 +689,7 @@ def _is_logged_in(page):
 
 
 def login(page, state, state_applied=False):
-    # 1. 登录态注入（context 建时已带 storage_state 则只补 localStorage）
+                                                           
     if state:
         log("📇 尝试登录态注入...")
         try:
@@ -678,7 +703,7 @@ def login(page, state, state_applied=False):
             log("❌ 登录态失效，请更换")
         except Exception as e:
             log(f"⚠️ 登录态尝试异常: {e}")
-    # 2. 账密登录（best-effort：登录页结构以实测为准）
+                                     
     if not EMAIL or not PASSWORD:
         return False
     log("💣 尝试账号密码登录...")
@@ -779,12 +804,12 @@ def renew_heartbeat(page, require_captcha=False):
     if DRY_RUN:
         return ("PENDING", before, before, "DRY_RUN 演练，未点击")
 
-    # 录制 SOP Step 2：先点 #free-body 展开服务器卡片，否则 heartbeat 区不渲染
+                                                           
     btn = page.locator("#free-renew-btn")
     try:
         card = page.locator("#free-body").first
         card.scroll_into_view_if_needed(timeout=5000)
-        # 按钮还没出来才点卡片展开，避免多余点击
+                             
         if not btn.is_visible(timeout=2000):
             card.click(timeout=5000)
             log("👆 已点击服务器卡片展开 heartbeat 区")
@@ -830,8 +855,8 @@ def renew_heartbeat(page, require_captcha=False):
         return ("PENDING", before, before,
                 f"按钮持续 disabled: {hint[:100]}" if hint else "按钮持续 disabled（周次数用完或已顶满）")
 
-    # 连续续满：单次 +1 天，循环直到顶满/额度用完。
-    # 上限取本周 cap（默认 7），8 次封顶防死循环；每轮复查门控，GO 才继续。
+                               
+                                              
     import math
     try:
         cap_n = int((st0.get("data") or {}).get("renews_per_week") or 7)
@@ -860,10 +885,10 @@ def renew_heartbeat(page, require_captcha=False):
             except Exception:
                 return _partial("PENDING", "按钮未恢复使能（疑似已顶满/次数用完）")
 
-        # hCaptcha：页面为准（token 单次有效，每轮复查）。
-        # 只要验证框可见且未通过，就先过盾再点按钮，否则页内直接 toast 劝退。
-        # 注意 widget 是 render=explicit 懒加载：先把验证区滚进视口才会渲染，
-        # 否则 iframe 占位不出、#checkbox 永不出现（录制里也是滚屏后才点的）。
+                                         
+                                               
+                                                        
+                                                     
         try:
             page.locator("#free-captcha").first.scroll_into_view_if_needed(timeout=5000)
             time.sleep(3)
@@ -888,7 +913,7 @@ def renew_heartbeat(page, require_captcha=False):
         except Exception:
             pass
 
-        # 真鼠标点击按钮中心（trusted 事件）；被遮挡时回退 JS 直触
+                                            
         try:
             btn.scroll_into_view_if_needed(timeout=5000)
         except Exception:
@@ -991,7 +1016,7 @@ def update_github_secret(name, value):
 
 
 # ============================================================
-# 自检（无依赖可跑）：decide_gate 用例
+                          
 # ============================================================
 
 def run_selftest():
@@ -1035,7 +1060,7 @@ def main():
     current_ip = get_current_ip(PROXY_SERVER)
     log(f"🎯 当前出口IP: {current_ip}")
 
-    # 1) API 预检优先：SKIP/FAIL 直接汇报退出，不启动浏览器
+                                         
     log("📡 API 预检中（capReached/atCeiling/abuse 门控，未到期免开浏览器）…")
     pre = api_free_status(state)
     log(f"📡 预检: {pre['decision']}({pre['note']})")
