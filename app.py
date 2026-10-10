@@ -862,6 +862,13 @@ def renew_heartbeat(page, require_captcha=False):
 
         # hCaptcha：页面为准（token 单次有效，每轮复查）。
         # 只要验证框可见且未通过，就先过盾再点按钮，否则页内直接 toast 劝退。
+        # 注意 widget 是 render=explicit 懒加载：先把验证区滚进视口才会渲染，
+        # 否则 iframe 占位不出、#checkbox 永不出现（录制里也是滚屏后才点的）。
+        try:
+            page.locator("#free-captcha").first.scroll_into_view_if_needed(timeout=5000)
+            time.sleep(3)
+        except Exception:
+            pass
         api_captcha = require_captcha or (st0.get("ok") and bool(st0["data"].get("require_captcha")))
         widget_visible = len(_find_visible_hcaptcha_frames(page)) > 0
         already_passed = _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page)
