@@ -420,8 +420,50 @@ def _get_hcaptcha_token(page):
         return ""
 
 
-def _is_drag_challenge_open(page):
-    """拖拽/拼图题是否弹起（需人工/无障碍 cookie，CI 内不硬解）。"""
+def _hcaptcha_checkbox_checked(page):
+    """框内 #checkbox（稳定 div，28x28，role=checkbox）的 aria-checked 状态。"""
+    try:
+        for frame in page.frames:
+            if "hcaptcha.com" not in (frame.url or ""):
+                continue
+            try:
+                v = frame.evaluate(
+                    """() => { const c = document.getElementById('checkbox');
+                        return c ? c.getAttribute('aria-checked') : ''; }""")
+                if v == "true":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+def _hcaptcha_max_frame_h(page):
+    """当前可见 hCaptcha iframe 的最大高度（挑战弹起时框体会显著长高）。"""
+    mh = 0
+    try:
+        for handle in page.query_selector_all(HCAPTCHA_IFRAME_SELECTOR):
+            try:
+                box = handle.bounding_box()
+                if box and box["width"] > 10 and box["height"] > 10:
+                    mh = max(mh, box["height"])
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return mh
+
+
+def _is_drag_challenge_open(page, base_h=0):
+    """拖拽/拼图题是否弹起（需人工/无障碍 cookie，CI 内不硬解）。
+
+    注意挑战内容在跨域 iframe 内，body 文本读不到，必须看框体是否展开。"""
+    try:
+        if base_h and _hcaptcha_max_frame_h(page) >= max(base_h + 80, 250):
+            return True
+    except Exception:
+        pass
     try:
         return page.evaluate(
             """() => {
@@ -467,36 +509,51 @@ def _human_click(page, x, y):
 
 
 def hcaptcha_blind_pass(page, timeout=60):
-    """hCaptcha checkbox 盲点单点：iframe 盒坐标（复选框约框内左侧 x≈18~34，垂直居中）。
+    """hCaptcha checkbox：先点框内 #checkbox 元素（稳定 div），失败才退化为 iframe 盒坐标。
 
-    毒化铁律：事先只做轻量 iframe 盒读取；单点只打一次；之后只轮询 token，不再点。
-    返回 True（token 就绪）/ 'DRAG'（拖拽题弹起，转人工）/ False（超时）。"""
-    if _get_hcaptcha_token(page):
-        log("✅ hCaptcha token 已就绪，无需点击")
+    毒化铁律：单点只打一次；之后轮询 token / aria-checked / 框体展开，不再点。
+    返回 True（验证通过）/ 'DRAG'（挑战弹起，转人工）/ False（超时）。"""
+    if _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page):
+        log("✅ hCaptcha 已通过，无需点击")
         return True
     frames = _find_visible_hcaptcha_frames(page)
     if not frames:
         log("ℹ️ 未检测到 hCaptcha 验证框，无需验证。")
         return True
-    try:
-        box = frames[-1].bounding_box()
-    except Exception:
-        box = None
-    if not box:
-        log("⚠️ 拿不到验证框坐标，跳过点击。")
-        return False
-    x = box["x"] + random.uniform(18, 34)
-    y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
-    log(f"🖱️ 盲点点击 hCaptcha checkbox（iframe 盒 {int(box['width'])}x{int(box['height'])}）...")
-    if not _human_click(page, x, y):
-        return False
+    base_h = _hcaptcha_max_frame_h(page)
+    clicked = False
+    # 1) 框内元素直点（#checkbox 为稳定 div，Playwright 点击走 CDP 可信事件）
+    for frame in page.frames:
+        if "hcaptcha.com" not in (frame.url or ""):
+            continue
+        try:
+            frame.locator("#checkbox").first.click(timeout=3000)
+            log("🖱️ 已点击框内 #checkbox 元素")
+            clicked = True
+            break
+        except Exception:
+            continue
+    # 2) 退化：iframe 盒坐标（复选框约框内左侧 x≈18~34，垂直居中，人形时序）
+    if not clicked:
+        try:
+            box = frames[-1].bounding_box()
+        except Exception:
+            box = None
+        if not box:
+            log("⚠️ 拿不到验证框坐标，跳过点击。")
+            return False
+        x = box["x"] + random.uniform(18, 34)
+        y = box["y"] + box["height"] / 2 + random.uniform(-4, 4)
+        log(f"🖱️ 坐标兜底点击 checkbox（iframe 盒 {int(box['width'])}x{int(box['height'])}）...")
+        if not _human_click(page, x, y):
+            return False
     start = time.time()
     while time.time() - start < timeout:
-        if _get_hcaptcha_token(page):
+        if _get_hcaptcha_token(page) or _hcaptcha_checkbox_checked(page):
             log("✅ hCaptcha 验证通过！")
             return True
-        if _is_drag_challenge_open(page):
-            log("🧩 拖拽/拼图题弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
+        if _is_drag_challenge_open(page, base_h):
+            log("🧩 挑战弹起（需人工或刷新无障碍 cookie），本次不再硬解。")
             try:
                 page.screenshot(path="kerit-drag.png")
             except Exception:
@@ -504,6 +561,10 @@ def hcaptcha_blind_pass(page, timeout=60):
             return "DRAG"
         time.sleep(2)
     log("❌ hCaptcha 验证超时。")
+    try:
+        page.screenshot(path="kerit-captcha-timeout.png")
+    except Exception:
+        pass
     return False
 
 
